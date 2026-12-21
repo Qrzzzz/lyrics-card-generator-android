@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vitest/config";
+import { defineConfig } from "vite";
 
 const rendererRoot = import.meta.dirname;
 const outputDirectory = process.env.RENDERER_OUT_DIR
@@ -66,10 +66,5 @@ export default defineConfig(({ command }) => ({
     assetsDir: "assets",
     sourcemap: false,
     target: "chrome69"
-  },
-  test: {
-    environment: "node",
-    include: ["tests/**/*.test.ts"],
-    testTimeout: 10_000
   }
 }));

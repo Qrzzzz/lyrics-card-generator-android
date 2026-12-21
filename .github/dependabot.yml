@@ -7,8 +7,6 @@ updates:
       interval: monthly
       time: "09:00"
       timezone: Asia/Shanghai
-    # Historical PRs are settled. Version-only SemVer filtering leaves security updates enabled.
-    # https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference#update-types--allow--
     open-pull-requests-limit: 1
     allow:
       - dependency-name: "*"
@@ -20,20 +18,10 @@ updates:
         applies-to: version-updates
         patterns: ["react", "react-dom", "@types/react", "@types/react-dom"]
         update-types: ["minor", "patch"]
-      vitest:
-        applies-to: version-updates
-        patterns: ["vitest", "@vitest/*"]
-        update-types: ["minor", "patch"]
-      react-security:
-        applies-to: security-updates
-        patterns: ["react", "react-dom", "@types/react", "@types/react-dom"]
-      vitest-security:
-        applies-to: security-updates
-        patterns: ["vitest", "@vitest/*"]
       renderer-compatible:
         applies-to: version-updates
         patterns: ["*"]
-        exclude-patterns: ["react", "react-dom", "@types/react", "@types/react-dom", "vitest", "@vitest/*"]
+        exclude-patterns: ["react", "react-dom", "@types/react", "@types/react-dom"]
         update-types: ["minor", "patch"]
 
   - package-ecosystem: gradle
@@ -49,14 +37,9 @@ updates:
     commit-message:
       prefix: "deps(gradle)"
     groups:
-      android-test:
-        applies-to: version-updates
-        patterns: ["androidx.test*", "androidx.test.espresso*"]
-        update-types: ["minor", "patch"]
       gradle-compatible:
         applies-to: version-updates
         patterns: ["*"]
-        exclude-patterns: ["androidx.test*", "androidx.test.espresso*"]
         update-types: ["minor", "patch"]
 
   - package-ecosystem: github-actions

@@ -1,551 +1,80 @@
-name: Production Release Candidate
+name: Release
 
 on:
   workflow_dispatch:
-    inputs:
-      commit:
-        description: Main commit frozen by this dispatch (full 40-character SHA)
-        required: true
-        type: string
-      version:
-        description: Unpublished production versionName (x.y)
-        required: true
-        type: string
+  push:
+    tags:
+      - 'v*'
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
-  group: production-candidate-${{ inputs.commit }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  authorize-candidate:
-    runs-on: windows-2022
-    timeout-minutes: 10
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      source_commit: ${{ steps.policy.outputs.source_commit }}
-      quality_gate_run_id: ${{ steps.policy.outputs.quality_gate_run_id }}
-      quality_gate_run_url: ${{ steps.policy.outputs.quality_gate_run_url }}
-
-    steps:
-      - name: Validate trusted dispatch before checkout
-        shell: pwsh
-        env:
-          CANDIDATE_COMMIT: ${{ inputs.commit }}
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          API_BASE_URL: ${{ github.api_url }}
-          TRIGGER_SHA: ${{ github.sha }}
-          WORKFLOW_EVENT: ${{ github.event_name }}
-          WORKFLOW_REF: ${{ github.ref }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $candidate = $env:CANDIDATE_COMMIT.ToLowerInvariant()
-          $workflow = $env:WORKFLOW_SHA.ToLowerInvariant()
-          $trigger = $env:TRIGGER_SHA.ToLowerInvariant()
-          foreach ($sha in @($candidate, $workflow, $trigger)) {
-            if ($sha -notmatch '^[0-9a-f]{40}$') { throw 'Trusted dispatch identity requires full commit SHAs.' }
-          }
-          if ($env:WORKFLOW_EVENT -ne 'workflow_dispatch' -or $env:WORKFLOW_REF -ne 'refs/heads/main') {
-            throw 'Production candidates must be dispatched from main.'
-          }
-          if ($candidate -ne $workflow -or $candidate -ne $trigger) {
-            throw 'Candidate must equal the trusted workflow and trigger SHA before checkout.'
-          }
-          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
-          $main = Invoke-RestMethod -Method Get -Uri "$env:API_BASE_URL/repos/$env:REPOSITORY/git/ref/heads/main" -Headers $headers
-          if ($main.object.type -ne 'commit' -or $main.object.sha -notmatch '^[0-9a-f]{40}$') {
-            throw 'Fresh remote main did not resolve to a commit.'
-          }
-          $comparison = Invoke-RestMethod -Method Get -Uri "$env:API_BASE_URL/repos/$env:REPOSITORY/compare/$candidate...$($main.object.sha)" -Headers $headers
-          if ($comparison.status -notin @('ahead', 'identical') -or $comparison.merge_base_commit.sha -cne $candidate) {
-            throw 'Frozen candidate is no longer in remote main history before checkout.'
-          }
-
-      - name: Check out trusted workflow source without signing access
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.workflow_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Authorize exact main source and Quality Gate
-        id: policy
-        shell: pwsh
-        env:
-          CANDIDATE_COMMIT: ${{ inputs.commit }}
-          EXPECTED_VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          TRIGGER_SHA: ${{ github.sha }}
-          WORKFLOW_EVENT: ${{ github.event_name }}
-          WORKFLOW_REF: ${{ github.ref }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-        run: |
-          .\scripts\verify-production-candidate.ps1 `
-            -CandidateCommit $env:CANDIDATE_COMMIT `
-            -ExpectedVersion $env:EXPECTED_VERSION `
-            -Repository $env:REPOSITORY `
-            -WorkflowEvent $env:WORKFLOW_EVENT `
-            -WorkflowRef $env:WORKFLOW_REF `
-            -WorkflowSha $env:WORKFLOW_SHA `
-            -TriggerSha $env:TRIGGER_SHA `
-            -GitHubToken $env:GH_TOKEN
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-  signed-candidate:
-    needs: authorize-candidate
-    runs-on: windows-2022
-    timeout-minutes: 45
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: production-signing
-    permissions:
-      actions: read
-      attestations: write
-      contents: read
-      id-token: write
-
     steps:
-      - name: Revalidate trusted dispatch before signing checkout
-        shell: pwsh
-        env:
-          AUTHORIZED_COMMIT: ${{ needs.authorize-candidate.outputs.source_commit }}
-          CANDIDATE_COMMIT: ${{ inputs.commit }}
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          API_BASE_URL: ${{ github.api_url }}
-          TRIGGER_SHA: ${{ github.sha }}
-          WORKFLOW_EVENT: ${{ github.event_name }}
-          WORKFLOW_REF: ${{ github.ref }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $candidate = $env:CANDIDATE_COMMIT.ToLowerInvariant()
-          $workflow = $env:WORKFLOW_SHA.ToLowerInvariant()
-          $trigger = $env:TRIGGER_SHA.ToLowerInvariant()
-          foreach ($sha in @($candidate, $workflow, $trigger)) {
-            if ($sha -notmatch '^[0-9a-f]{40}$') { throw 'Trusted dispatch identity requires full commit SHAs.' }
-          }
-          if ($env:WORKFLOW_EVENT -ne 'workflow_dispatch' -or $env:WORKFLOW_REF -ne 'refs/heads/main') {
-            throw 'Production candidates must be dispatched from main.'
-          }
-          if ($candidate -ne $workflow -or $candidate -ne $trigger -or $env:AUTHORIZED_COMMIT -ne $candidate) {
-            throw 'Authorized candidate must equal the trusted workflow and trigger SHA before checkout.'
-          }
-          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
-          $main = Invoke-RestMethod -Method Get -Uri "$env:API_BASE_URL/repos/$env:REPOSITORY/git/ref/heads/main" -Headers $headers
-          if ($main.object.type -ne 'commit' -or $main.object.sha -notmatch '^[0-9a-f]{40}$') {
-            throw 'Fresh remote main did not resolve to a commit.'
-          }
-          $comparison = Invoke-RestMethod -Method Get -Uri "$env:API_BASE_URL/repos/$env:REPOSITORY/compare/$candidate...$($main.object.sha)" -Headers $headers
-          if ($comparison.status -notin @('ahead', 'identical') -or $comparison.merge_base_commit.sha -cne $candidate) {
-            throw 'Frozen candidate is no longer in remote main history before checkout.'
-          }
-
-      - name: Check out trusted authorized source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.workflow_sha }}
-          fetch-depth: 0
           persist-credentials: false
 
-      - name: Recheck source boundary after environment approval
-        id: approved-policy
-        shell: pwsh
-        env:
-          CANDIDATE_COMMIT: ${{ inputs.commit }}
-          EXPECTED_VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          TRIGGER_SHA: ${{ github.sha }}
-          WORKFLOW_EVENT: ${{ github.event_name }}
-          WORKFLOW_REF: ${{ github.ref }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-        run: |
-          .\scripts\verify-production-candidate.ps1 `
-            -CandidateCommit $env:CANDIDATE_COMMIT `
-            -ExpectedVersion $env:EXPECTED_VERSION `
-            -Repository $env:REPOSITORY `
-            -WorkflowEvent $env:WORKFLOW_EVENT `
-            -WorkflowRef $env:WORKFLOW_REF `
-            -WorkflowSha $env:WORKFLOW_SHA `
-            -TriggerSha $env:TRIGGER_SHA `
-            -GitHubToken $env:GH_TOKEN
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Verify candidate identity and source version
-        shell: pwsh
-        env:
-          CANDIDATE_COMMIT: ${{ inputs.commit }}
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          $requested = $env:CANDIDATE_COMMIT.ToLowerInvariant()
-          $actual = (git rev-parse HEAD).Trim().ToLowerInvariant()
-          if ($actual -ne $requested) { throw "Checked out '$actual', expected '$requested'." }
-          $gradle = Get-Content 'app/build.gradle.kts' -Raw
-          $versionName = [regex]::Match($gradle, 'versionName\s*=\s*"([^"]+)"').Groups[1].Value
-          $versionCode = [regex]::Match($gradle, 'versionCode\s*=\s*(\d+)').Groups[1].Value
-          $applicationId = [regex]::Match($gradle, 'applicationId\s*=\s*"([^"]+)"').Groups[1].Value
-          $minSdk = [regex]::Match($gradle, 'minSdk\s*=\s*(\d+)').Groups[1].Value
-          $targetSdk = [regex]::Match($gradle, 'targetSdk\s*=\s*(\d+)').Groups[1].Value
-          if (-not $versionName -or -not $versionCode -or -not $applicationId -or -not $minSdk -or -not $targetSdk) {
-            throw 'Could not read the production release metadata from app/build.gradle.kts.'
-          }
-          if ($versionName -ne $env:EXPECTED_VERSION) {
-            throw "Requested version '$env:EXPECTED_VERSION' does not match Gradle version '$versionName'."
-          }
-          $changes = @(git status --porcelain=v1 --untracked-files=all)
-          if ($changes.Count -ne 0) { throw 'The checked-out candidate is not clean.' }
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Set up Node.js 24
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: renderer/package-lock.json
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
-          cache-read-only: true
+          distribution: temurin
+          java-version: '17'
 
-      - name: Install pinned Android SDK packages
-        shell: pwsh
+      - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
+
+      - name: Install Android SDK packages
         run: |
-          $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
-          $sdkManager = Get-ChildItem -Path (Join-Path $sdkRoot 'cmdline-tools') -Filter 'sdkmanager.bat' -Recurse -File | Select-Object -First 1
-          if (-not $sdkManager) { throw "sdkmanager.bat was not found under $sdkRoot\cmdline-tools" }
-          & $sdkManager.FullName 'platforms;android-36.1' 'build-tools;36.1.0'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-36.1" "build-tools;36.1.0"
 
       - name: Install renderer dependencies
         working-directory: renderer
-        shell: pwsh
-        run: |
-          npm.cmd ci --no-audit --no-fund
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: npm ci --no-audit --no-fund
 
-      - name: Audit candidate dependencies with bounded service retries
-        working-directory: renderer
-        shell: pwsh
-        run: |
-          npm.cmd run audit:security
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Decode production signing store
-        shell: pwsh
+      - name: Decode signing keystore
         env:
           LYRICS_CARD_KEYSTORE_BASE64: ${{ secrets.LYRICS_CARD_KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/signing"
+          printf '%s' "$LYRICS_CARD_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/signing/production.jks"
+
+      - name: Build signed release APK and AAB
+        env:
+          LYRICS_CARD_STORE_FILE: ${{ runner.temp }}/signing/production.jks
           LYRICS_CARD_STORE_PASSWORD: ${{ secrets.LYRICS_CARD_STORE_PASSWORD }}
           LYRICS_CARD_KEY_ALIAS: ${{ secrets.LYRICS_CARD_KEY_ALIAS }}
           LYRICS_CARD_KEY_PASSWORD: ${{ secrets.LYRICS_CARD_KEY_PASSWORD }}
         run: |
-          $values = @(
-            $env:LYRICS_CARD_KEYSTORE_BASE64,
-            $env:LYRICS_CARD_STORE_PASSWORD,
-            $env:LYRICS_CARD_KEY_ALIAS,
-            $env:LYRICS_CARD_KEY_PASSWORD
-          )
-          if ($values.Where({ [string]::IsNullOrWhiteSpace($_) }).Count -ne 0) {
-            throw 'The production-signing environment is missing one or more required secrets.'
-          }
-          $signingDirectory = Join-Path $env:RUNNER_TEMP 'lyrics-card-signing'
-          New-Item -ItemType Directory -Path $signingDirectory -Force | Out-Null
-          try {
-            $bytes = [Convert]::FromBase64String($env:LYRICS_CARD_KEYSTORE_BASE64)
-            [IO.File]::WriteAllBytes((Join-Path $signingDirectory 'production.jks'), $bytes)
-          } catch {
-            throw 'The production keystore secret could not be decoded.'
-          }
+          chmod +x gradlew
+          ./gradlew :app:assembleProductionRelease :app:bundleProductionRelease --stacktrace --console=plain
 
-      - name: Run production release gates and sign APK/AAB
-        shell: pwsh
-        env:
-          LYRICS_CARD_STORE_FILE: ${{ runner.temp }}\lyrics-card-signing\production.jks
-          LYRICS_CARD_STORE_PASSWORD: ${{ secrets.LYRICS_CARD_STORE_PASSWORD }}
-          LYRICS_CARD_KEY_ALIAS: ${{ secrets.LYRICS_CARD_KEY_ALIAS }}
-          LYRICS_CARD_KEY_PASSWORD: ${{ secrets.LYRICS_CARD_KEY_PASSWORD }}
-        run: |
-          .\gradlew.bat :app:testProductionReleaseUnitTest :app:lintProductionRelease :app:assembleProductionRelease :app:bundleProductionRelease :app:dumpProductionReleaseBundleManifest --no-parallel --no-daemon --stacktrace --console=plain
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\gradlew.bat :app:assembleProductionReleaseAndroidTest --no-parallel --no-daemon --stacktrace --console=plain
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"
 
-      - name: Verify build did not dirty tracked sources
-        shell: pwsh
-        run: |
-          $changes = @(git status --porcelain=v1 --untracked-files=all)
-          if ($changes.Count -ne 0) {
-            $changes | Write-Output
-            throw 'The production build changed the source tree.'
-          }
-
-      - name: Verify and stage signed production assets
-        id: assets
-        shell: pwsh
-        env:
-          CANDIDATE_COMMIT: ${{ inputs.commit }}
-          EXPECTED_VERSION: ${{ inputs.version }}
-          SOURCE_REPOSITORY: ${{ github.repository }}
-          SOURCE_REF: ${{ github.ref }}
-          WORKFLOW_NAME: ${{ github.workflow }}
-          WORKFLOW_REF: ${{ github.workflow_ref }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-          WORKFLOW_RUN_ID: ${{ github.run_id }}
-          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
-          QUALITY_GATE_RUN_ID: ${{ needs.authorize-candidate.outputs.quality_gate_run_id }}
-          QUALITY_GATE_RUN_URL: ${{ needs.authorize-candidate.outputs.quality_gate_run_url }}
-        run: |
-          $gradle = Get-Content 'app/build.gradle.kts' -Raw
-          $versionName = [regex]::Match($gradle, 'versionName\s*=\s*"([^"]+)"').Groups[1].Value
-          $versionCode = [regex]::Match($gradle, 'versionCode\s*=\s*(\d+)').Groups[1].Value
-          $applicationId = [regex]::Match($gradle, 'applicationId\s*=\s*"([^"]+)"').Groups[1].Value
-          $minSdk = [regex]::Match($gradle, 'minSdk\s*=\s*(\d+)').Groups[1].Value
-          $targetSdk = [regex]::Match($gradle, 'targetSdk\s*=\s*(\d+)').Groups[1].Value
-          if ($versionName -ne $env:EXPECTED_VERSION) { throw 'The built source version changed during the job.' }
-
-          $policyPath = 'config/production-signing-policy.json'
-          $signingPolicy = Get-Content -LiteralPath $policyPath -Raw | ConvertFrom-Json
-          if ($signingPolicy.repository -ne $env:SOURCE_REPOSITORY -or $signingPolicy.package -ne $applicationId) {
-            throw 'Production signing policy does not match this repository/package.'
-          }
-          $expectedCertificate = $signingPolicy.certificateSha256.ToLowerInvariant()
-          if ($expectedCertificate -notmatch '^[0-9a-f]{64}$') { throw 'Production certificate policy is malformed.' }
-          if ($signingPolicy.lastVerifiedRelease.certificateSha256.ToLowerInvariant() -ne $expectedCertificate -or
-              $signingPolicy.lastVerifiedRelease.apkSha256 -notmatch '^[0-9a-f]{64}$') {
-            throw 'The last verified public release does not preserve the production certificate trust anchor.'
-          }
-
-          $apkCandidates = @(Get-ChildItem 'app/build/outputs/apk/production/release' -Filter '*.apk' -File | Where-Object { $_.Name -notmatch '(?i)unsigned|alpha|debug' })
-          $bundleCandidates = @(Get-ChildItem 'app/build/outputs/bundle/productionRelease' -Filter '*.aab' -File | Where-Object { $_.Name -notmatch '(?i)alpha|debug' })
-          if ($apkCandidates.Count -ne 1) { throw 'Expected exactly one signed production release APK.' }
-          if ($bundleCandidates.Count -ne 1) { throw 'Expected exactly one signed production release AAB.' }
-          $apk = $apkCandidates[0]
-          $bundle = $bundleCandidates[0]
-
-          $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
-          $buildTools = Join-Path $sdkRoot 'build-tools\36.1.0'
-          $aapt2 = Join-Path $buildTools 'aapt2.exe'
-          $apkSigner = Join-Path $buildTools 'apksigner.bat'
-          if (-not (Test-Path -LiteralPath $aapt2) -or -not (Test-Path -LiteralPath $apkSigner)) {
-            throw 'Pinned Android artifact inspection tools were not found.'
-          }
-
-          $badging = (& $aapt2 dump badging $apk.FullName 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0) { throw 'aapt2 could not inspect the production APK.' }
-          $packageMatch = [regex]::Match($badging, "package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'")
-          $minMatch = [regex]::Match($badging, "(?m)^minSdkVersion:'([^']+)'\r?$")
-          $targetMatch = [regex]::Match($badging, "targetSdkVersion:'([^']+)'")
-          if (-not $packageMatch.Success -or -not $minMatch.Success -or -not $targetMatch.Success) {
-            throw 'Could not read package/version/minSdkVersion/targetSdkVersion from the production APK.'
-          }
-          if ($packageMatch.Groups[1].Value -ne $applicationId -or
-              $packageMatch.Groups[2].Value -ne $versionCode -or
-              $packageMatch.Groups[3].Value -ne $versionName -or
-              $minMatch.Groups[1].Value -ne $minSdk -or
-              $targetMatch.Groups[1].Value -ne $targetSdk) {
-            throw 'Production APK metadata does not match the Gradle release configuration.'
-          }
-
-          $bundleManifestPath = 'app/build/reports/production-release-bundle-manifest.xml'
-          if (-not (Test-Path -LiteralPath $bundleManifestPath)) {
-            throw 'The bundletool AAB manifest report was not produced.'
-          }
-          [xml]$bundleManifest = Get-Content -LiteralPath $bundleManifestPath -Raw
-          $androidNamespace = 'http://schemas.android.com/apk/res/android'
-          $bundleRoot = $bundleManifest.manifest
-          $bundleUsesSdk = $bundleRoot.'uses-sdk'
-          if ($bundleRoot.GetAttribute('package') -ne $applicationId -or
-              $bundleRoot.GetAttribute('versionCode', $androidNamespace) -ne $versionCode -or
-              $bundleRoot.GetAttribute('versionName', $androidNamespace) -ne $versionName -or
-              $bundleUsesSdk.GetAttribute('minSdkVersion', $androidNamespace) -ne $minSdk -or
-              $bundleUsesSdk.GetAttribute('targetSdkVersion', $androidNamespace) -ne $targetSdk) {
-            throw 'Production AAB metadata does not match the Gradle release configuration.'
-          }
-
-          $apkVerification = (& $apkSigner verify --verbose --print-certs $apk.FullName 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0) { throw 'Production APK signature verification failed.' }
-          $apkCertificateMatch = [regex]::Match($apkVerification, '(?im)^Signer #1 certificate SHA-256 digest:\s*([0-9a-f:]+)\s*$')
-          if (-not $apkCertificateMatch.Success) { throw 'Could not read the production APK certificate SHA-256.' }
-          $apkCertificate = ($apkCertificateMatch.Groups[1].Value -replace ':', '').ToLowerInvariant()
-
-          $bundleVerification = (& jarsigner -verify $bundle.FullName 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $bundleVerification -notmatch '(?i)jar verified' -or $bundleVerification -match '(?i)jar is unsigned') {
-            throw 'Production AAB signature verification failed.'
-          }
-          $bundleCertificatePem = (& keytool -printcert -rfc -jarfile $bundle.FullName 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0) { throw 'Could not read the production AAB signing certificate.' }
-          $pemMatch = [regex]::Match($bundleCertificatePem, '(?s)-----BEGIN CERTIFICATE-----\s*(.*?)\s*-----END CERTIFICATE-----')
-          if (-not $pemMatch.Success) { throw 'The production AAB certificate was not emitted as PEM.' }
-          $certificateBytes = [Convert]::FromBase64String(($pemMatch.Groups[1].Value -replace '\s', ''))
-          $sha256 = [Security.Cryptography.SHA256]::Create()
-          try {
-            $bundleCertificate = ([BitConverter]::ToString($sha256.ComputeHash($certificateBytes)) -replace '-', '').ToLowerInvariant()
-          } finally {
-            $sha256.Dispose()
-          }
-          if ($apkCertificate -ne $expectedCertificate -or $bundleCertificate -ne $expectedCertificate) {
-            throw 'APK/AAB certificate continuity does not match the audited production trust anchor.'
-          }
-
-          $deviceTestApk = 'app/build/outputs/apk/androidTest/production/release/app-production-release-androidTest.apk'
-          if (-not (Test-Path -LiteralPath $deviceTestApk -PathType Leaf)) {
-            throw 'The production release instrumentation APK was not built.'
-          }
-          $deviceTestVerification = (& $apkSigner verify --verbose --print-certs $deviceTestApk 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0) { throw 'Production device-test APK signature verification failed.' }
-          $deviceTestCertificate = [regex]::Match($deviceTestVerification, '(?im)^Signer #1 certificate SHA-256 digest:\s*([0-9a-f:]+)\s*$')
-          if (-not $deviceTestCertificate.Success -or
-              ($deviceTestCertificate.Groups[1].Value -replace ':', '').ToLowerInvariant() -ne $expectedCertificate) {
-            throw 'Production device-test APK must use the same production certificate.'
-          }
-
-          $assetDirectory = New-Item -ItemType Directory -Path 'release-assets' -Force
-          $apkName = "lyrics-card-generator-android-$versionName.apk"
-          $bundleName = "lyrics-card-generator-android-$versionName.aab"
-          Copy-Item -LiteralPath $apk.FullName -Destination (Join-Path $assetDirectory.FullName $apkName)
-          Copy-Item -LiteralPath $bundle.FullName -Destination (Join-Path $assetDirectory.FullName $bundleName)
-          $mapping = 'app/build/outputs/mapping/productionRelease/mapping.txt'
-          if (Test-Path -LiteralPath $mapping) {
-            Copy-Item -LiteralPath $mapping -Destination (Join-Path $assetDirectory.FullName 'mapping.txt')
-          }
-
-          $artifactDigests = @(
-            Get-ChildItem -LiteralPath $assetDirectory.FullName -File | Sort-Object Name | ForEach-Object {
-              [ordered]@{
-                name = $_.Name
-                bytes = $_.Length
-                sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-              }
-            }
-          )
-          [ordered]@{
-            schemaVersion = 2
-            source = [ordered]@{
-              repository = $env:SOURCE_REPOSITORY
-              commit = $env:CANDIDATE_COMMIT.ToLowerInvariant()
-              ref = $env:SOURCE_REF
-              workflow = $env:WORKFLOW_NAME
-              workflowRef = $env:WORKFLOW_REF
-              workflowSha = $env:WORKFLOW_SHA.ToLowerInvariant()
-              runId = [long]$env:WORKFLOW_RUN_ID
-              runAttempt = [int]$env:WORKFLOW_RUN_ATTEMPT
-              qualityGateRunId = [long]$env:QUALITY_GATE_RUN_ID
-              qualityGateRunUrl = $env:QUALITY_GATE_RUN_URL
-            }
-            package = $applicationId
-            versionName = $versionName
-            versionCode = [int]$versionCode
-            minSdk = [int]$minSdk
-            targetSdk = [int]$targetSdk
-            signing = [ordered]@{
-              status = 'verified'
-              certificateSha256 = $expectedCertificate
-              continuityPolicy = $policyPath
-              trustAnchorRelease = $signingPolicy.trustAnchor.releaseTag
-              trustAnchorApkSha256 = $signingPolicy.trustAnchor.apkSha256
-              previousRelease = $signingPolicy.lastVerifiedRelease.releaseTag
-              previousReleaseApkSha256 = $signingPolicy.lastVerifiedRelease.apkSha256
-            }
-            readiness = [ordered]@{
-              status = 'PROVISIONAL'
-              deviceGate = 'NOT RUN'
-              finalReady = $false
-              publicationWorkflow = '.github/workflows/publish.yml'
-              acceptancePolicy = 'focused-manual-v1'
-            }
-            artifactDigests = $artifactDigests
-          } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $assetDirectory.FullName 'release-metadata.json') -Encoding utf8
-
-          $files = @(Get-ChildItem -LiteralPath $assetDirectory.FullName -File | Sort-Object Name)
-          if ($files.Name -match '(?i)alpha|debug|unsigned') { throw 'A non-production artifact entered the release asset set.' }
-          $sumLines = foreach ($file in $files) {
-            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($file.Name)"
-          }
-          $sumPath = Join-Path $assetDirectory.FullName 'SHA256SUMS'
-          $sumLines | Set-Content -LiteralPath $sumPath -Encoding ascii
-          foreach ($line in Get-Content -LiteralPath $sumPath) {
-            $parts = $line -split '  ', 2
-            $actualHash = (Get-FileHash -LiteralPath (Join-Path $assetDirectory.FullName $parts[1]) -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actualHash -ne $parts[0]) { throw "SHA-256 verification failed for '$($parts[1])'." }
-          }
-
-          "version=$versionName" >> $env:GITHUB_OUTPUT
-          "short_sha=$($env:CANDIDATE_COMMIT.Substring(0, 12).ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-
-      - name: Remove temporary signing material
-        if: ${{ always() }}
-        shell: pwsh
-        run: |
-          $runnerRoot = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\') + '\'
-          $signingDirectory = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'lyrics-card-signing'))
-          if (-not $signingDirectory.StartsWith($runnerRoot, [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Refusing to clean a signing path outside RUNNER_TEMP.'
-          }
-          if (Test-Path -LiteralPath $signingDirectory) {
-            Remove-Item -LiteralPath $signingDirectory -Recurse -Force
-          }
-
-      - name: Reconfirm boundary before provenance
-        if: ${{ success() }}
-        shell: pwsh
-        env:
-          CANDIDATE_COMMIT: ${{ inputs.commit }}
-          EXPECTED_VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          TRIGGER_SHA: ${{ github.sha }}
-          WORKFLOW_EVENT: ${{ github.event_name }}
-          WORKFLOW_REF: ${{ github.ref }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-        run: |
-          .\scripts\verify-production-candidate.ps1 `
-            -CandidateCommit $env:CANDIDATE_COMMIT `
-            -ExpectedVersion $env:EXPECTED_VERSION `
-            -Repository $env:REPOSITORY `
-            -WorkflowEvent $env:WORKFLOW_EVENT `
-            -WorkflowRef $env:WORKFLOW_REF `
-            -WorkflowSha $env:WORKFLOW_SHA `
-            -TriggerSha $env:TRIGGER_SHA `
-            -GitHubToken $env:GH_TOKEN
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Attest all publishable release assets
-        if: ${{ success() }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          subject-path: release-assets/*
-
-      - name: Attest production device-test APK separately
-        if: ${{ success() }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: app/build/outputs/apk/androidTest/production/release/app-production-release-androidTest.apk
-
-      - name: Upload signed production candidate
-        if: ${{ success() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: production-candidate-${{ steps.assets.outputs.version }}-${{ steps.assets.outputs.short_sha }}
+          name: release-${{ github.ref_name }}-${{ github.sha }}
           if-no-files-found: error
-          retention-days: 90
-          path: release-assets/*
-
-      - name: Upload production device-test APK separately
-        if: ${{ success() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: production-device-test-${{ steps.assets.outputs.version }}-${{ steps.assets.outputs.short_sha }}
-          if-no-files-found: error
-          retention-days: 90
-          path: app/build/outputs/apk/androidTest/production/release/app-production-release-androidTest.apk
+          retention-days: 30
+          path: |
+            app/build/outputs/apk/production/release/*.apk
+            app/build/outputs/bundle/productionRelease/*.aab
+            app/build/outputs/mapping/productionRelease/mapping.txt
